@@ -1,0 +1,45 @@
+{
+  "name": "PocImuShield",
+  "version": "1.0.0",
+  "description": "Driver header-only untuk shield POC_IMU V1.0 di Heltec Wireless Tracker (ESP32-S3): IMU MPU-6500, RTC DS3231, microSD, dan switch power 1.8V.",
+  "keywords": "mpu6500, imu, ds3231, rtc, sd, microsd, esp32-s3, heltec, wireless-tracker, shield",
+  "authors": [
+    {
+      "name": "Irham",
+      "maintainer": true
+    }
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/USERNAME/PocImuShield.git"
+  },
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "headers": "PocImuShield.h",
+  "build": {
+    "srcDir": "src"
+  },
+  "export": {
+    "exclude": [
+      ".pio",
+      ".vscode",
+      "extras/PlatformIO/.pio"
+    ]
+  },
+  "examples": [
+    {
+      "name": "BasicLogger",
+      "base": "examples/BasicLogger",
+      "files": [
+        "BasicLogger.ino"
+      ]
+    },
+    {
+      "name": "SelfTest",
+      "base": "examples/SelfTest",
+      "files": [
+        "SelfTest.ino"
+      ]
+    }
+  ]
+}
