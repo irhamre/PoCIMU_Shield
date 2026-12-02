@@ -1,0 +1,18 @@
+# PlatformIO
+.pio/
+.pioenvs/
+.piolibdeps/
+
+# VS Code (simpan extensions.json saja)
+.vscode/*
+!.vscode/extensions.json
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Log & data hasil test
+*.log
+*.csv
