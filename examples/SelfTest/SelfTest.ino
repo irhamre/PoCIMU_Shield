@@ -1,8 +1,13 @@
 /*
   POC_IMU Shield SelfTest  -  Heltec Wireless Tracker ESP32-S3 (Arduino IDE / PlatformIO)
   Berdiri sendiri (tidak memakai library PocImuShield) supaya tetap bisa mendiagnosa shield bermasalah.
-  Test: 1.8V switch, I2C bus, DS3231 RTC (+ INT/SQW), MPU-6500 IMU, microSD (SPI)
-  Library: Wire, SPI, SD, FS (semua bawaan core ESP32) - tidak perlu lib_deps
+  Test: 1.8V switch, I2C bus, DS3231 RTC (+ INT/SQW), MPU-6500 IMU, microSD (SPI), DS18B20,
+        MLX90614 (suhu IR, I2C 0x5A), MAX30102 (PPG, I2C 0x57)
+  MLX90614 & MAX30102: driver register langsung di file ini (tanpa library)
+  Library shield: tidak pakai (semua kode shield ada di file ini)
+  Library DS18B20: OneWire + DallasTemperature
+      Arduino IDE : Library Manager -> install "OneWire" (Paul Stoffregen) dan "DallasTemperature" (Miles Burton)
+      PlatformIO  : lib_deps = paulstoffregen/OneWire, milesburton/DallasTemperature
 
   Pin map (Schematic POC_IMU V1.0):
     I2C_SDA  = GPIO6     I2C_SCL  = GPIO7
@@ -13,6 +18,10 @@
     SD_CS    = GPIO4
     SPI_SCK  = GPIO9     SPI_MOSI = GPIO10    SPI_MISO = GPIO11  (shared dgn LoRa)
     LORA_CS  = GPIO8     (di-HIGH-kan supaya LoRa diam di bus SPI)
+    DS18B20  : DQ = GPIO15, VDD = GPIO17 (di-drive HIGH), GND = TP5,
+               pull-up 4.7k antara pin header 17 dan 15
+    MLX90614 / MAX30102 : BUS TERPISAH (Wire1) SDA GPIO26, SCL GPIO37, VIN = Vext (pin "Ve", GPIO3), GND
+                          INT tidak dipakai
 
   Serial 115200. Perintah:
     t = semua test ulang      r = test RTC       m = test IMU      d = test SD
@@ -21,6 +30,10 @@
     x = diagnosa hardware (rail 3V3, level bus I2C, short, bus recovery)
     c = power-cycle test 10x (cek bocor SDA-SCL & ACK tiap siklus)
     a = test AD0: toggle GPIO46, cek alamat MPU ikut pindah 0x68/0x69
+    w = test DS18B20         k = test MLX90614         h = test MAX30102
+    e = toggle Vext (GPIO3) HIGH/LOW + scan bus sensor
+    b = cek level & scan bus sensor (Wire1 GPIO26/37)    i = scan kedua bus
+    g = tes pin kandidat bus sensor sebagai GPIO (cabut kabel modul dulu)
 */
 
 #include <Arduino.h>
@@ -29,6 +42,8 @@
 #include <SD.h>
 #include <FS.h>
 #include "driver/gpio.h"
+#include <OneWire.h>
+#include <DallasTemperature.h>
 
 // ---------------- Pin map ----------------
 #define PIN_I2C_SDA   6
@@ -43,6 +58,16 @@
 #define PIN_SPI_MISO  11
 #define PIN_LORA_CS   8
 
+// Bus I2C KEDUA (Wire1) khusus modul sensor 3.3V (MLX90614, MAX30102).
+// Terpisah total dari bus shield 1.8V (GPIO6/7: MPU-6500 + DS3231),
+// jadi pull-up 3.3V modul tidak pernah menyentuh MPU (VDDIO 1.8V).
+// Hasil tes 'g': GPIO35 & GPIO48 tertarik HIGH dari luar, GPIO36 terbebani ke GND
+// (di-drive HIGH cuma 1.8V) -> JANGAN dipakai. GPIO26 & GPIO37 bebas.
+#define PIN_S_SDA     26
+#define PIN_S_SCL     37
+#define S_I2C_FREQ    100000
+#define SBUS          Wire1
+
 #define I2C_FREQ      100000
 #define SD_FREQ_SLOW  4000000
 #define SD_FREQ_FAST  20000000
@@ -51,6 +76,26 @@
 // Alamat MPU dideteksi otomatis (0x69 kalau AD0 HIGH, 0x68 kalau AD0 LOW)
 #define AD0_DRIVE     1      // 1 = GPIO46 men-drive AD0 HIGH. 0 = GPIO46 dilepas (INPUT), pakai bodge AD0 -> 3V3
 #define RTC_INSTALLED 1      // 1 = DS3231 terpasang, 0 = belum dipasang (test RTC dilewati)
+
+// ---------------- DS18B20 ----------------
+#define DS_INSTALLED  1      // 0 = test DS18B20 dilewati
+#define PIN_DS18B20   15     // DQ
+#define PIN_DS_VDD    17     // VDD sensor dari GPIO (HIGH). -1 kalau VDD ke 3V3
+#define DS_RESOLUTION 12     // 9..12 bit
+#define DS_MAX        8
+
+// ---------------- MLX90614 & MAX30102 ----------------
+#define MLX_INSTALLED 0
+#define MLX_ADDR      0x5A
+#define MAX_INSTALLED 1
+#define MAX_ADDR      0x57
+#define PIN_MAX_INT   -1     // INT tidak dipakai (isi GPIO kalau nanti disambung)
+
+// ---------------- Vext (power sensor MLX/MAX, juga TFT & GNSS) ----------------
+#define PIN_VEXT      3
+#define VEXT_ON       HIGH   // Wireless Tracker V1.1: HIGH = Vext nyala. Kalau sensor tidak ACK, coba LOW
+#define VEXT_SENSORS  1      // 1 = MLX/MAX disuplai dari Vext (GPIO3)
+#define MAX_FINGER_IR 50000  // IR di atas ini = ada jari
 
 // ---------------- MPU-6500 registers ----------------
 #define MPU_SMPLRT_DIV    0x19
@@ -109,6 +154,10 @@ bool imuPowered = false;
 bool imuOK = false;
 bool rtcOK = false;
 bool sdOK = false;
+bool dsOK = false;
+bool mlxOK = false;
+int  vextLevel = VEXT_ON;
+bool maxOK = false;
 bool livePrint = true;
 
 enum {
@@ -116,12 +165,13 @@ enum {
   T_RTC_ACK, T_RTC_TICK, T_RTC_OSF, T_RTC_SQW,
   T_IMU_ACK, T_IMU_WHO, T_IMU_ACC, T_IMU_GYR, T_IMU_TEMP,
   T_SD_MOUNT, T_SD_WRITE, T_SD_READ, T_SD_SPEED, T_SD_FAST,
+  T_DS_FOUND, T_DS_POWER, T_DS_TEMP,
+  T_MLX_ACK, T_MLX_TEMP,
+  T_MAX_ID, T_MAX_DATA, T_MAX_TEMP,
   T_COUNT
 };
+struct DT { uint16_t y; uint8_t mo, d, h, mi, s, dow; };   // didefinisikan di atas supaya prototype otomatis Arduino IDE valid
 struct TestResult { const char* name; int state; };  // -1 none, 0 FAIL, 1 PASS, 2 WARN
-
-// Tipe didefinisikan sebelum fungsi pertama supaya prototype otomatis Arduino IDE tidak error
-struct DT { uint16_t y; uint8_t mo, d, h, mi, s, dow; };
 TestResult results[T_COUNT] = {
   {"1V8 switch OFF -> MPU hilang", -1},
   {"1V8 switch ON  -> MPU muncul", -1},
@@ -139,6 +189,14 @@ TestResult results[T_COUNT] = {
   {"SD baca & verifikasi data",    -1},
   {"SD speed test 512 KB",         -1},
   {"SD mount @20 MHz",             -1},
+  {"DS18B20 terdeteksi (GPIO15)",  -1},
+  {"DS18B20 VDD (bukan parasite)", -1},
+  {"DS18B20 suhu valid + CRC",     -1},
+  {"MLX90614 ACK @0x5A",           -1},
+  {"MLX90614 suhu ambien & objek", -1},
+  {"MAX30102 ACK + PART ID 0x15",  -1},
+  {"MAX30102 data FIFO (IR/RED)",  -1},
+  {"MAX30102 suhu die",            -1},
 };
 
 void setResult(int idx, int state) { results[idx].state = state; }
@@ -152,26 +210,35 @@ SPIClass sdSPI(FSPI);
 // =====================================================================
 //  I2C helpers
 // =====================================================================
-bool i2cWrite(uint8_t addr, uint8_t reg, uint8_t val) {
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  Wire.write(val);
-  return Wire.endTransmission() == 0;
+bool i2cWriteBus(TwoWire& w, uint8_t addr, uint8_t reg, uint8_t val) {
+  w.beginTransmission(addr);
+  w.write(reg);
+  w.write(val);
+  return w.endTransmission() == 0;
 }
 
-bool i2cRead(uint8_t addr, uint8_t reg, uint8_t* buf, uint8_t len) {
-  Wire.beginTransmission(addr);
-  Wire.write(reg);
-  if (Wire.endTransmission(false) != 0) return false;
-  if (Wire.requestFrom(addr, len) != len) return false;
-  for (uint8_t i = 0; i < len; i++) buf[i] = Wire.read();
+bool i2cReadBus(TwoWire& w, uint8_t addr, uint8_t reg, uint8_t* buf, uint8_t len) {
+  w.beginTransmission(addr);
+  w.write(reg);
+  if (w.endTransmission(false) != 0) return false;
+  if (w.requestFrom(addr, len) != len) return false;
+  for (uint8_t i = 0; i < len; i++) buf[i] = w.read();
   return true;
 }
 
-bool i2cPresent(uint8_t addr) {
-  Wire.beginTransmission(addr);
-  return Wire.endTransmission() == 0;
+bool i2cPresentBus(TwoWire& w, uint8_t addr) {
+  w.beginTransmission(addr);
+  return w.endTransmission() == 0;
 }
+
+// Bus shield (Wire)
+bool i2cWrite(uint8_t a, uint8_t r, uint8_t v)              { return i2cWriteBus(Wire, a, r, v); }
+bool i2cRead(uint8_t a, uint8_t r, uint8_t* b, uint8_t n)   { return i2cReadBus(Wire, a, r, b, n); }
+bool i2cPresent(uint8_t a)                                  { return i2cPresentBus(Wire, a); }
+// Bus sensor (Wire1)
+bool sWrite(uint8_t a, uint8_t r, uint8_t v)                { return i2cWriteBus(SBUS, a, r, v); }
+bool sRead(uint8_t a, uint8_t r, uint8_t* b, uint8_t n)     { return i2cReadBus(SBUS, a, r, b, n); }
+bool sPresent(uint8_t a)                                    { return i2cPresentBus(SBUS, a); }
 
 int i2cScan(bool verbose) {
   int n = 0;
@@ -191,9 +258,136 @@ int i2cScan(bool verbose) {
   return n;
 }
 
+int sScan(bool verbose) {
+  int n = 0;
+  if (verbose) Log.printf("  I2C scan bus SENSOR (Wire1, SDA=GPIO%d SCL=GPIO%d):\n", PIN_S_SDA, PIN_S_SCL);
+  for (uint8_t a = 1; a < 127; a++) {
+    if (sPresent(a)) {
+      n++;
+      if (verbose) {
+        const char* t = "";
+        if (a == 0x5A) t = "(MLX90614)";
+        else if (a == 0x57) t = "(MAX30102)";
+        Log.printf("    - 0x%02X %s\n", a, t);
+      }
+    }
+  }
+  if (verbose) Log.printf("  Total device: %d\n", n);
+  return n;
+}
+
+// Tes pin kandidat bus sensor sebagai GPIO biasa (Wire1 dimatikan dulu).
+// Pin bebas: pull-up -> 1, pull-down -> 0. Kalau tidak ikut, ada yang menarik pin itu dari luar.
+void gpioPinTest() {
+  Log.println("\n=== TES PIN GPIO (Wire1 dimatikan, cabut kabel modul dulu) ===");
+  SBUS.end();
+  delay(10);
+  const int pins[] = {35, 36, 37, 26, 48};
+  for (int p : pins) gpio_reset_pin((gpio_num_t)p);   // lepas total dari matrix I2C
+  delay(10);
+  for (int p : pins) {
+    pinMode(p, INPUT_PULLUP);   delay(20); int up = digitalRead(p);
+    pinMode(p, INPUT_PULLDOWN); delay(20); int dn = digitalRead(p);
+    pinMode(p, INPUT);
+    const char* st;
+    if (up == 1 && dn == 0)      st = "BEBAS (OK dipakai)";
+    else if (up == 0 && dn == 0) st = "DITARIK LOW dari luar (short ke GND / jalur lain?)";
+    else if (up == 1 && dn == 1) st = "DITARIK HIGH dari luar (tersambung ke rail / jalur lain?)";
+    else                         st = "aneh (cek solderan)";
+    Log.printf("  GPIO%-2d  pull-up=%d  pull-down=%d  -> %s%s\n", p, up, dn, st,
+               (p == PIN_S_SDA) ? "   [SDA sekarang]" : (p == PIN_S_SCL) ? "   [SCL sekarang]" : "");
+  }
+  Log.println("  Tes output (UKUR multimeter di pin header SDA & SCL):");
+  pinMode(PIN_S_SDA, OUTPUT); pinMode(PIN_S_SCL, OUTPUT);
+  digitalWrite(PIN_S_SDA, HIGH); digitalWrite(PIN_S_SCL, HIGH);
+  delay(5);
+  Log.printf("    -> HIGH 8 detik (harus ~3.3V). Readback SDA=%d SCL=%d\n",
+             digitalRead(PIN_S_SDA), digitalRead(PIN_S_SCL));
+  delay(8000);
+  digitalWrite(PIN_S_SDA, LOW);  digitalWrite(PIN_S_SCL, LOW);
+  Log.println("    -> LOW 4 detik (harus ~0V)");    delay(4000);
+  pinMode(PIN_S_SDA, INPUT); pinMode(PIN_S_SCL, INPUT);
+  Log.println("  Selesai. Ketik 'b' untuk mengaktifkan bus sensor lagi.");
+}
+
+// Bus recovery Wire1: kalau slave menahan SDA LOW, kirim s.d. 18 pulsa SCL + STOP
+int sBusRecover() {
+  pinMode(PIN_S_SDA, INPUT_PULLUP);
+  pinMode(PIN_S_SCL, OUTPUT_OPEN_DRAIN);
+  digitalWrite(PIN_S_SCL, HIGH); delayMicroseconds(20);
+  int clk = 0;
+  while (clk < 18 && digitalRead(PIN_S_SDA) == LOW) {
+    digitalWrite(PIN_S_SCL, LOW);  delayMicroseconds(20);
+    digitalWrite(PIN_S_SCL, HIGH); delayMicroseconds(20);
+    clk++;
+  }
+  bool freed = digitalRead(PIN_S_SDA) == HIGH;
+  pinMode(PIN_S_SDA, OUTPUT_OPEN_DRAIN);
+  digitalWrite(PIN_S_SDA, LOW);  delayMicroseconds(20);
+  digitalWrite(PIN_S_SCL, HIGH); delayMicroseconds(20);
+  digitalWrite(PIN_S_SDA, HIGH); delayMicroseconds(20);
+  pinMode(PIN_S_SDA, INPUT); pinMode(PIN_S_SCL, INPUT);
+  return freed ? clk : -1;
+}
+
+// Cek level idle SDA/SCL bus sensor (pull-up modul -> harus HIGH saat Vext ON)
+void sensorBusBegin() {
+  SBUS.end();
+  gpio_reset_pin((gpio_num_t)PIN_S_SDA);
+  gpio_reset_pin((gpio_num_t)PIN_S_SCL);
+  pinMode(PIN_S_SDA, INPUT);
+  pinMode(PIN_S_SCL, INPUT);
+  delay(5);
+  int sda = digitalRead(PIN_S_SDA), scl = digitalRead(PIN_S_SCL);
+  Log.printf("\n=== BUS SENSOR (Wire1) ===\n  Idle: SDA(GPIO%d)=%s  SCL(GPIO%d)=%s\n",
+             PIN_S_SDA, sda ? "HIGH" : "LOW", PIN_S_SCL, scl ? "HIGH" : "LOW");
+  if (!sda || !scl)
+    Log.println("  [WARN] SDA/SCL LOW: modul belum dapat power (Vext OFF?), kabel tertukar, atau modul tanpa pull-up.\n"
+                "         (Driver I2C tetap mengaktifkan pull-up internal ESP ~45k sebagai cadangan.)");
+  if (!sda) {
+    int r = sBusRecover();
+    if (r >= 0) Log.printf("  Bus recovery: SDA lepas setelah %d pulsa clock (slave sempat macet)\n", r);
+    else        Log.println("  Bus recovery GAGAL: SDA tetap LOW -> short / kabel / modul menahan SDA");
+  }
+  SBUS.begin(PIN_S_SDA, PIN_S_SCL, S_I2C_FREQ);
+  SBUS.setTimeOut(50);
+}
+
 // =====================================================================
 //  Power 1.8V
 // =====================================================================
+int sensorCount() {
+  return (sPresent(0x57) ? 1 : 0) + (sPresent(0x5A) ? 1 : 0);
+}
+
+void vextSet(int level) {
+  vextLevel = level;
+  pinMode(PIN_VEXT, OUTPUT);
+  digitalWrite(PIN_VEXT, level);
+  delay(150);
+}
+
+// Coba kedua polaritas GPIO3, pilih yang membuat MLX/MAX menjawab
+void vextAutoDetect() {
+#if VEXT_SENSORS
+  Log.println("\n=== DETEKSI POLARITAS VEXT (GPIO3) ===");
+  int best = VEXT_ON, bestN = -1, bestAll = -1;
+  const int lv[2] = {HIGH, LOW};
+  for (int i = 0; i < 2; i++) {
+    vextSet(lv[i]);
+    int n = sensorCount();
+    int all = sScan(false);
+    Log.printf("  GPIO3=%s -> MLX/MAX menjawab: %d, total device bus sensor: %d\n", lv[i] ? "HIGH" : "LOW ", n, all);
+    if (n > bestN || (n == bestN && all > bestAll)) { best = lv[i]; bestN = n; bestAll = all; }
+  }
+  vextSet(best);
+  Log.printf("  Dipakai: GPIO3=%s%s\n", best ? "HIGH" : "LOW",
+             bestN > 0 ? "" : "  <-- TIDAK ADA sensor menjawab di kedua polaritas: ukur pin Ve (harus ~3.3V)");
+  if (bestN > 0 && best != VEXT_ON)
+    Log.printf("  Tip: set #define VEXT_ON %s supaya tidak perlu deteksi ulang\n", best ? "HIGH" : "LOW");
+#endif
+}
+
 void imuPower(bool on) {
   digitalWrite(PIN_SW_1V8, on ? HIGH : LOW);
   imuPowered = on;
@@ -523,7 +717,7 @@ void testSwitch() {
   bool presentOff = anyMpuPresent();
   Log.printf("  SW OFF: device di 0x69 %s, 0x68 %s\n",
              i2cPresent(0x69) ? "ADA" : "tidak ada", i2cPresent(0x68) ? "ADA" : "tidak ada");
-  setResult(T_SW_OFF, !presentOff);
+  setResult(T_SW_OFF, !presentOff);   // modul sensor di bus terpisah -> tidak ada back-feed
 
   imuPower(true);
   bool presentOn = anyMpuPresent();
@@ -948,6 +1142,394 @@ void testSD() {
 }
 
 // =====================================================================
+//  DS18B20 (OneWire + DallasTemperature)
+// =====================================================================
+OneWire oneWire(PIN_DS18B20);
+DallasTemperature ds(&oneWire);
+DeviceAddress dsAddr[DS_MAX];
+uint8_t  dsCount = 0;
+float    dsLastC[DS_MAX];
+bool     dsConverting = false;
+uint32_t dsConvStart = 0;
+
+void dsPower(bool on) {
+#if PIN_DS_VDD >= 0
+  pinMode(PIN_DS_VDD, OUTPUT);
+  digitalWrite(PIN_DS_VDD, on ? HIGH : LOW);
+  if (on) delay(20);
+#endif
+}
+
+void dsAddrStr(const DeviceAddress a, char* out) {
+  for (uint8_t i = 0; i < 8; i++) sprintf(out + i * 2, "%02X", a[i]);
+  out[16] = '\0';
+}
+
+uint8_t dsScan(bool verbose) {
+  ds.begin();
+  dsCount = ds.getDeviceCount();
+  if (dsCount > DS_MAX) dsCount = DS_MAX;
+  for (uint8_t i = 0; i < dsCount; i++) {
+    dsLastC[i] = NAN;
+    if (!ds.getAddress(dsAddr[i], i)) continue;
+    ds.setResolution(dsAddr[i], DS_RESOLUTION);
+    if (verbose) {
+      char s[17];
+      dsAddrStr(dsAddr[i], s);
+      bool crcOk = OneWire::crc8(dsAddr[i], 7) == dsAddr[i][7];
+      Log.printf("  #%u ROM %s  family 0x%02X%s  CRC %s\n", i, s, dsAddr[i][0],
+                 dsAddr[i][0] == 0x28 ? " (DS18B20)" : " (bukan DS18B20?)", crcOk ? "OK" : "SALAH");
+    }
+  }
+  return dsCount;
+}
+
+void testDS18B20() {
+  Log.println("\n=== TEST DS18B20 (DQ GPIO15, VDD GPIO17) ===");
+  dsOK = false;
+  setResult(T_DS_FOUND, -1); setResult(T_DS_POWER, -1); setResult(T_DS_TEMP, -1);
+#if !DS_INSTALLED
+  Log.println("  Dilewati: DS_INSTALLED = 0");
+  return;
+#endif
+  dsPower(true);
+  pinMode(PIN_DS18B20, INPUT);
+  delay(5);
+  int idle = digitalRead(PIN_DS18B20);
+  Log.printf("  Level idle DQ: %s %s\n", idle ? "HIGH" : "LOW",
+             idle ? "(pull-up OK)" : "<-- LOW: pull-up 4.7k hilang / DQ short GND / VDD-DQ tertukar");
+
+  uint8_t n = dsScan(true);
+  setResult(T_DS_FOUND, n > 0);
+  Log.printf("  [%s] DS18B20 ditemukan: %u\n", n ? "PASS" : "FAIL", n);
+  if (!n) {
+    Log.println("         Cek: kabel DQ ke pin 15, pull-up 4.7k ke pin 17, VDD ke pin 17, GND ke TP5,");
+    Log.println("         urutan kaki TO-92 (datar menghadap kamu): 1=GND 2=DQ 3=VDD");
+    return;
+  }
+
+  bool parasite = ds.isParasitePowerMode();
+  setResult(T_DS_POWER, parasite ? 2 : 1);
+  Log.printf("  [%s] Mode power: %s\n", parasite ? "WARN" : "PASS",
+             parasite ? "PARASITE -> VDD sensor tidak tersambung ke GPIO17/3V3" : "VDD eksternal");
+
+  // Tunggu dengan waktu tetap: banyak DS18B20 clone salah menjawab polling "konversi selesai"
+  ds.setCheckForConversion(false);
+  ds.setWaitForConversion(false);
+  uint16_t convMs = ds.millisToWaitForConversion(DS_RESOLUTION) + 50;
+
+  float temps[DS_MAX];
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    ds.requestTemperatures();
+    delay(convMs);
+    bool any85 = false;
+    for (uint8_t i = 0; i < n; i++) {
+      temps[i] = ds.getTempC(dsAddr[i]);
+      if (temps[i] == 85.0f) any85 = true;
+    }
+    if (!any85) break;
+    Log.printf("  Percobaan %d masih 85.00 C, ulangi konversi...\n", attempt);
+  }
+
+  // Tampilkan isi scratchpad untuk diagnosa
+  for (uint8_t i = 0; i < n; i++) {
+    uint8_t sp[9];
+    if (ds.readScratchPad(dsAddr[i], sp)) {
+      bool crcOk = OneWire::crc8(sp, 8) == sp[8];
+      int res = 9 + ((sp[4] >> 5) & 0x03);
+      Log.printf("  #%u scratchpad: %02X %02X %02X %02X %02X %02X %02X %02X %02X  (res %d-bit, CRC %s)\n",
+                 i, sp[0], sp[1], sp[2], sp[3], sp[4], sp[5], sp[6], sp[7], sp[8], res, crcOk ? "OK" : "SALAH");
+    } else {
+      Log.printf("  #%u scratchpad: gagal dibaca\n", i);
+    }
+  }
+
+  float rtcC = NAN;
+  if (RTC_INSTALLED && rtcOK) rtcTemp(rtcC);
+  int good = 0;
+  for (uint8_t i = 0; i < n; i++) {
+    float c = temps[i];                    // getTempC sudah cek CRC scratchpad
+    dsLastC[i] = c;
+    bool ok = c != DEVICE_DISCONNECTED_C && c != 85.0f && c > -20.0f && c < 70.0f;
+    if (ok) good++;
+    if (c == DEVICE_DISCONNECTED_C)
+      Log.printf("  #%u: GAGAL baca (CRC salah / terputus)\n", i);
+    else if (c == 85.0f)
+      Log.printf("  #%u: 85.00 C = nilai reset -> konversi tidak jalan walau sudah ditunggu %u ms\n", i, convMs);
+    else if (!isnan(rtcC))
+      Log.printf("  #%u: %.2f C  (RTC %.2f C, selisih %+.2f C)\n", i, c, rtcC, c - rtcC);
+    else
+      Log.printf("  #%u: %.2f C\n", i, c);
+  }
+  setResult(T_DS_TEMP, good == n);
+  Log.printf("  [%s] Suhu valid: %d/%u sensor\n", good == n ? "PASS" : "FAIL", good, n);
+  dsOK = n > 0;                            // live tetap jalan selama sensor terdeteksi
+}
+
+// Live: konversi async, tidak memblok loop
+void dsLiveUpdate() {
+  if (!dsOK || dsCount == 0) return;
+  uint32_t convMs = ds.millisToWaitForConversion(DS_RESOLUTION);
+  if (!dsConverting) {
+    ds.requestTemperatures();
+    dsConvStart = millis();
+    dsConverting = true;
+  } else if (millis() - dsConvStart >= convMs) {
+    for (uint8_t i = 0; i < dsCount; i++) dsLastC[i] = ds.getTempC(dsAddr[i]);
+    dsConverting = false;
+  }
+}
+
+// =====================================================================
+//  MLX90614 (SMBus, register langsung)
+// =====================================================================
+// Baca RAM/EEPROM 16-bit. Return false kalau gagal atau flag error (bit15) aktif.
+bool mlxReadWord(uint8_t cmd, uint16_t& val) {
+  SBUS.beginTransmission(MLX_ADDR);
+  SBUS.write(cmd);
+  if (SBUS.endTransmission(false) != 0) return false;
+  if (SBUS.requestFrom((uint8_t)MLX_ADDR, (uint8_t)3) != 3) return false;
+  uint8_t lo = SBUS.read(), hi = SBUS.read();
+  SBUS.read();                                   // PEC (diabaikan)
+  val = ((uint16_t)hi << 8) | lo;
+  return true;
+}
+
+bool mlxReadTemp(uint8_t cmd, float& c) {        // 0x06 = ambien, 0x07 = objek
+  uint16_t raw;
+  if (!mlxReadWord(cmd, raw)) return false;
+  if (raw & 0x8000) return false;                // flag error
+  c = raw * 0.02f - 273.15f;
+  return true;
+}
+
+float mlxLastTa = NAN, mlxLastTo = NAN;
+
+void testMLX90614() {
+  Log.println("\n=== TEST MLX90614 (I2C 0x5A) ===");
+  mlxOK = false;
+  setResult(T_MLX_ACK, -1); setResult(T_MLX_TEMP, -1);
+#if !MLX_INSTALLED
+  Log.println("  Dilewati: MLX_INSTALLED = 0");
+  return;
+#endif
+  bool ack = sPresent(MLX_ADDR);
+  setResult(T_MLX_ACK, ack);
+  Log.printf("  [%s] MLX90614 ACK di 0x5A\n", ack ? "PASS" : "FAIL");
+  if (!ack) {
+    Log.println("         Cek kabel SDA->GPIO26, SCL->GPIO37, VIN->Ve (3.3V saat Vext ON), GND modul");
+    return;
+  }
+
+  uint16_t id[4];
+  bool idOk = true;
+  for (int i = 0; i < 4; i++) idOk &= mlxReadWord(0x3C + i, id[i]);
+  if (idOk) Log.printf("  ID: %04X-%04X-%04X-%04X\n", id[0], id[1], id[2], id[3]);
+
+  float ta, to;
+  bool okTa = mlxReadTemp(0x06, ta), okTo = mlxReadTemp(0x07, to);
+  float rtcC = NAN;
+  if (RTC_INSTALLED && rtcOK) rtcTemp(rtcC);
+  if (okTa) Log.printf("  Ambien : %.2f C\n", ta);
+  if (okTa && !isnan(rtcC)) Log.printf("           (RTC %.2f C, selisih %+.2f C)\n", rtcC, ta - rtcC);
+  if (okTo) Log.printf("  Objek  : %.2f C  (arahkan ke tangan -> naik ke ~30-35 C)\n", to);
+
+  bool valid = okTa && okTo && ta > -10 && ta < 70 && to > -40 && to < 125;
+  setResult(T_MLX_TEMP, valid);
+  Log.printf("  [%s] Pembacaan suhu %s\n", valid ? "PASS" : "FAIL",
+             valid ? "valid" : "gagal / flag error / di luar rentang");
+  mlxLastTa = okTa ? ta : NAN;
+  mlxLastTo = okTo ? to : NAN;
+  mlxOK = valid;
+}
+
+// =====================================================================
+//  MAX30102 (register langsung) + deteksi detak sederhana
+// =====================================================================
+#define MAX_REG_INT1      0x00
+#define MAX_REG_INT2      0x01
+#define MAX_REG_FIFO_WR   0x04
+#define MAX_REG_FIFO_OVF  0x05
+#define MAX_REG_FIFO_RD   0x06
+#define MAX_REG_FIFO_DATA 0x07
+#define MAX_REG_FIFO_CFG  0x08
+#define MAX_REG_MODE      0x09
+#define MAX_REG_SPO2      0x0A
+#define MAX_REG_LED1      0x0C   // RED
+#define MAX_REG_LED2      0x0D   // IR
+#define MAX_REG_TINT      0x1F
+#define MAX_REG_TFRAC     0x20
+#define MAX_REG_TCFG      0x21
+#define MAX_REG_REV       0xFE
+#define MAX_REG_PART      0xFF
+#define MAX_SAMPLE_MS     40      // 100 Hz / rata-rata 4 = 25 Hz
+
+uint32_t maxLastIR = 0, maxLastRed = 0;
+bool     maxFinger = false;
+float    maxBpm = 0;
+float    hrDC = 0, hrLP = 0, hrPrev = 0;
+uint32_t hrSampleIdx = 0, hrLastBeatIdx = 0;
+float    hrBuf[4];
+uint8_t  hrN = 0, hrPos = 0;
+
+bool maxInit() {
+  if (!sWrite(MAX_ADDR, MAX_REG_MODE, 0x40)) return false;     // reset
+  delay(10);
+  uint8_t m = 0x40;
+  for (int i = 0; i < 20 && (m & 0x40); i++) { sRead(MAX_ADDR, MAX_REG_MODE, &m, 1); delay(5); }
+  sWrite(MAX_ADDR, MAX_REG_FIFO_CFG, 0x50);   // rata-rata 4 sampel, FIFO rollover ON
+  sWrite(MAX_ADDR, MAX_REG_SPO2, 0x27);       // ADC 4096 nA, 100 sps (SR=001), pulse 411 us (18-bit)
+  sWrite(MAX_ADDR, 0x03, 0x02);                // INT_EN2: DIE_TEMP_RDY
+  sWrite(MAX_ADDR, MAX_REG_LED1, 0x24);       // RED ~7 mA
+  sWrite(MAX_ADDR, MAX_REG_LED2, 0x24);       // IR  ~7 mA
+  sWrite(MAX_ADDR, MAX_REG_FIFO_WR, 0);
+  sWrite(MAX_ADDR, MAX_REG_FIFO_OVF, 0);
+  sWrite(MAX_ADDR, MAX_REG_FIFO_RD, 0);
+  sWrite(MAX_ADDR, MAX_REG_MODE, 0x03);       // mode SpO2 (RED + IR)
+  uint8_t st[2];
+  sRead(MAX_ADDR, MAX_REG_INT1, st, 2);       // clear status
+  return true;
+}
+
+bool maxReadDieTemp(float& c) {
+  uint8_t st;
+  sRead(MAX_ADDR, MAX_REG_INT2, &st, 1);                    // clear flag lama
+  if (!sWrite(MAX_ADDR, 0x03, 0x02)) return false;           // INT_EN2: DIE_TEMP_RDY
+  if (!sWrite(MAX_ADDR, MAX_REG_TCFG, 0x01)) return false;   // TEMP_EN
+  bool rdy = false;
+  for (int i = 0; i < 30 && !rdy; i++) {                     // konversi ~29 ms
+    delay(5);
+    if (sRead(MAX_ADDR, MAX_REG_INT2, &st, 1) && (st & 0x02)) rdy = true;
+  }
+  if (!rdy) return false;
+  uint8_t ti, tf;
+  if (!sRead(MAX_ADDR, MAX_REG_TINT, &ti, 1) || !sRead(MAX_ADDR, MAX_REG_TFRAC, &tf, 1)) return false;
+  c = (int8_t)ti + (tf & 0x0F) * 0.0625f;
+  return true;
+}
+
+void hrReset() {
+  hrDC = hrLP = hrPrev = 0; hrN = hrPos = 0; maxBpm = 0; hrLastBeatIdx = 0;
+}
+
+// Detak sederhana: buang DC, low-pass, deteksi zero-crossing naik, rata-rata 4 interval
+void hrProcess(uint32_t ir) {
+  hrSampleIdx++;
+  maxFinger = ir > MAX_FINGER_IR;
+  if (!maxFinger) { hrReset(); return; }
+  if (hrDC == 0) hrDC = ir;
+  hrDC += ((float)ir - hrDC) * 0.05f;
+  float ac = hrDC - (float)ir;                   // darah naik -> IR turun -> ac positif
+  hrLP = hrLP * 0.6f + ac * 0.4f;
+  if (hrPrev <= 0 && hrLP > 0) {
+    uint32_t dtMs = (hrSampleIdx - hrLastBeatIdx) * MAX_SAMPLE_MS;
+    if (hrLastBeatIdx && dtMs >= 300 && dtMs <= 2000) {
+      hrBuf[hrPos] = 60000.0f / dtMs;
+      hrPos = (hrPos + 1) % 4;
+      if (hrN < 4) hrN++;
+      float sum = 0;
+      for (uint8_t i = 0; i < hrN; i++) sum += hrBuf[i];
+      maxBpm = sum / hrN;
+    }
+    if (!hrLastBeatIdx || dtMs >= 300) hrLastBeatIdx = hrSampleIdx;
+  }
+  hrPrev = hrLP;
+}
+
+// Ambil semua sampel di FIFO. Return jumlah sampel.
+int maxReadFifo(bool process) {
+  uint8_t wr, rd;
+  if (!sRead(MAX_ADDR, MAX_REG_FIFO_WR, &wr, 1) || !sRead(MAX_ADDR, MAX_REG_FIFO_RD, &rd, 1)) return -1;
+  int n = (wr - rd) & 0x1F;
+  for (int i = 0; i < n; i++) {
+    uint8_t b[6];
+    if (!sRead(MAX_ADDR, MAX_REG_FIFO_DATA, b, 6)) return -1;
+    uint32_t red = (((uint32_t)b[0] << 16) | ((uint32_t)b[1] << 8) | b[2]) & 0x3FFFF;
+    uint32_t ir  = (((uint32_t)b[3] << 16) | ((uint32_t)b[4] << 8) | b[5]) & 0x3FFFF;
+    maxLastRed = red;
+    maxLastIR = ir;
+    if (process) hrProcess(ir);
+  }
+  return n;
+}
+
+void testMAX30102() {
+  Log.println("\n=== TEST MAX30102 (I2C 0x57) ===");
+  maxOK = false;
+  setResult(T_MAX_ID, -1); setResult(T_MAX_DATA, -1); setResult(T_MAX_TEMP, -1);
+#if !MAX_INSTALLED
+  Log.println("  Dilewati: MAX_INSTALLED = 0");
+  return;
+#endif
+  if (!imuPowered) imuPower(true);
+  if (!sPresent(MAX_ADDR)) {
+    setResult(T_MAX_ID, 0);
+    Log.println("  [FAIL] MAX30102 tidak ACK di 0x57");
+    Log.println("         Cek kabel SDA->GPIO26, SCL->GPIO37, VIN->Ve, GND modul");
+    return;
+  }
+  uint8_t part = 0, rev = 0;
+  sRead(MAX_ADDR, MAX_REG_PART, &part, 1);
+  sRead(MAX_ADDR, MAX_REG_REV, &rev, 1);
+  bool idOk = part == 0x15;
+  setResult(T_MAX_ID, idOk ? 1 : 2);
+  Log.printf("  [%s] PART ID 0x%02X (harus 0x15), REV 0x%02X\n", idOk ? "PASS" : "WARN", part, rev);
+
+  if (!maxInit()) {
+    setResult(T_MAX_DATA, 0);
+    Log.println("  [FAIL] Gagal konfigurasi register");
+    return;
+  }
+
+  float dt;
+  bool tRead = maxReadDieTemp(dt);
+  bool tOk = tRead && dt > 5 && dt < 85;      // 0.00 C persis = register kosong, bukan suhu asli
+  setResult(T_MAX_TEMP, tOk);
+  if (tOk) Log.printf("  [PASS] Suhu die: %.2f C\n", dt);
+  else if (tRead) Log.printf("  [FAIL] Suhu die %.2f C tidak masuk akal (register kosong / modul clone?)\n", dt);
+  else     Log.println("  [FAIL] Suhu die gagal dibaca (DIE_TEMP_RDY tidak pernah set)");
+
+  // Kumpulkan sampel 1.2 s
+  hrReset();
+  int total = 0;
+  uint32_t irMin = 0x3FFFF, irMax = 0, sumIR = 0, sumRed = 0, cnt = 0;
+  uint32_t t0 = millis();
+  while (millis() - t0 < 1200) {
+    uint8_t wr, rd;
+    sRead(MAX_ADDR, MAX_REG_FIFO_WR, &wr, 1);
+    sRead(MAX_ADDR, MAX_REG_FIFO_RD, &rd, 1);
+    int n = (wr - rd) & 0x1F;
+    for (int i = 0; i < n; i++) {
+      uint8_t b[6];
+      if (!sRead(MAX_ADDR, MAX_REG_FIFO_DATA, b, 6)) break;
+      uint32_t red = (((uint32_t)b[0] << 16) | ((uint32_t)b[1] << 8) | b[2]) & 0x3FFFF;
+      uint32_t ir  = (((uint32_t)b[3] << 16) | ((uint32_t)b[4] << 8) | b[5]) & 0x3FFFF;
+      if (ir < irMin) irMin = ir;
+      if (ir > irMax) irMax = ir;
+      sumIR += ir; sumRed += red; cnt++;
+      maxLastIR = ir; maxLastRed = red;
+    }
+    total += n;
+    delay(20);
+  }
+  bool dataOk = total >= 15;
+  bool saturated = cnt && irMax >= 0x3FFF0;
+  setResult(T_MAX_DATA, dataOk && !saturated ? 1 : (dataOk ? 2 : 0));
+  if (cnt) {
+    Log.printf("  [%s] %d sampel dalam 1.2 s (harusnya ~30) | IR rata-rata %lu (min %lu max %lu) | RED %lu\n",
+               dataOk ? (saturated ? "WARN" : "PASS") : "FAIL", total,
+               (unsigned long)(sumIR / cnt), (unsigned long)irMin, (unsigned long)irMax, (unsigned long)(sumRed / cnt));
+    if (saturated) Log.println("         IR jenuh (262143) -> cahaya sekitar terlalu kuat / LED terlalu terang");
+    Log.printf("  Jari: %s. Tempelkan jari (diam, tekanan ringan) lalu lihat BPM di live print\n",
+               (sumIR / cnt) > MAX_FINGER_IR ? "TERDETEKSI" : "tidak ada");
+  } else {
+    Log.println("  [FAIL] Tidak ada sampel di FIFO -> sensor tidak mengukur");
+  }
+  hrReset();
+  maxOK = dataOk;
+}
+
+// =====================================================================
 //  Ringkasan
 // =====================================================================
 void printSummary() {
@@ -965,9 +1547,12 @@ void printSummary() {
   Log.printf("  IMU : %s\n", imuOK ? "BERFUNGSI" : "BERMASALAH");
   Log.printf("  RTC : %s\n", !RTC_INSTALLED ? "TIDAK DIPASANG (dilewati)" : rtcOK ? "BERFUNGSI" : "BERMASALAH");
   Log.printf("  SD  : %s\n", sdOK ? "BERFUNGSI" : "BERMASALAH");
+  Log.printf("  DS  : %s\n", !DS_INSTALLED ? "TIDAK DIPASANG (dilewati)" : results[T_DS_TEMP].state == 1 ? "BERFUNGSI" : "BERMASALAH");
+  Log.printf("  MLX : %s\n", !MLX_INSTALLED ? "TIDAK DIPASANG (dilewati)" : mlxOK ? "BERFUNGSI" : "BERMASALAH");
+  Log.printf("  MAX : %s\n", !MAX_INSTALLED ? "TIDAK DIPASANG (dilewati)" : maxOK ? "BERFUNGSI" : "BERMASALAH");
   Log.println("  Cek baterai RTC: cabut USB ~1 menit, colok lagi -> OSF harus 0 & jam tetap jalan");
   Log.println("===========================================");
-  Log.println("Perintah: t=semua, r=RTC, m=IMU, d=SD, x=diagnosa HW, c=power-cycle x10, a=test AD0, s=set RTC, i=scan, p=IMU power, l=live\n");
+  Log.println("Perintah: t=semua, r=RTC, m=IMU, d=SD, w=DS18B20, k=MLX, h=MAX30102, e=toggle Vext, b=cek bus sensor, g=tes pin GPIO35/36/37/26/48, x=diagnosa HW, c=power-cycle x10, a=test AD0, s=set RTC, i=scan, p=IMU power, l=live\n");
 }
 
 void runAllTests() {
@@ -976,6 +1561,9 @@ void runAllTests() {
   testRTC();
   testIMU();
   testSD();
+  testDS18B20();
+  testMLX90614();
+  testMAX30102();
   printSummary();
 }
 
@@ -999,6 +1587,15 @@ void setup() {
   pinMode(PIN_SD_CS, OUTPUT);   digitalWrite(PIN_SD_CS, HIGH);
   pinMode(PIN_LORA_CS, OUTPUT); digitalWrite(PIN_LORA_CS, HIGH);
 
+#if MAX_INSTALLED && PIN_MAX_INT >= 0
+  pinMode(PIN_MAX_INT, INPUT_PULLUP);   // INT MAX30102 open-drain (opsional)
+#endif
+
+  // VDD DS18B20 dari GPIO17
+#if DS_INSTALLED
+  dsPower(true);
+#endif
+
   // AD0 & CS IMU di-set SEBELUM IMU diberi power
 #if AD0_DRIVE
   pinMode(PIN_IMU_AD0, OUTPUT); digitalWrite(PIN_IMU_AD0, HIGH);  // -> 0x69
@@ -1012,7 +1609,22 @@ void setup() {
   gpio_set_drive_capability((gpio_num_t)PIN_SW_1V8, GPIO_DRIVE_CAP_0);
   digitalWrite(PIN_SW_1V8, LOW);
 
+#if VEXT_SENSORS
+  // Vext WAJIB nyala sebelum I2C dipakai: modul MLX/MAX yang tidak dapat power
+  // akan menahan SDA/SCL lewat dioda proteksinya dan bisa membuat seluruh bus I2C macet.
+  pinMode(PIN_VEXT, OUTPUT);
+  digitalWrite(PIN_VEXT, VEXT_ON);
+  delay(100);
+  Log.printf("Vext (GPIO3) ON -> power MLX90614 & MAX30102 (bus sensor GPIO%d/%d)\n", PIN_S_SDA, PIN_S_SCL);
+#endif
+
   diagHardware();   // ukur rail & bus, recovery I2C, lalu init Wire + SPI
+  imuPower(true);
+#if MLX_INSTALLED || MAX_INSTALLED
+  sensorBusBegin();
+  vextAutoDetect();
+  sScan(true);
+#endif
 
   runAllTests();
 }
@@ -1026,7 +1638,12 @@ void loop() {
       case 'm': testIMU(); printSummary(); break;
       case 'd': testSD(); printSummary(); break;
       case 's': if (RTC_INSTALLED) rtcSetFromCompileTime(); else Log.println("RTC belum dipasang"); break;
-      case 'i': i2cScan(true); break;
+      case 'i':
+        Log.println("Bus SHIELD (Wire, GPIO6/7, 1.8V):"); i2cScan(true);
+        Log.println("Bus SENSOR (Wire1, 3.3V):");          sScan(true);
+        break;
+      case 'b': sensorBusBegin(); sScan(true); break;
+      case 'g': gpioPinTest(); break;
       case 'p':
         imuPower(!imuPowered);
         Log.printf("IMU power -> %s\n", imuPowered ? "ON" : "OFF");
@@ -1037,13 +1654,38 @@ void loop() {
       case 'x': diagHardware(); break;
       case 'c': powerCycleTest(10); break;
       case 'a': testAD0(); break;
+      case 'w': testDS18B20(); printSummary(); break;
+      case 'k': testMLX90614(); printSummary(); break;
+      case 'e':
+        vextSet(vextLevel == HIGH ? LOW : HIGH);
+        Log.printf("Vext GPIO3 -> %s (ukur pin Ve sekarang)\n", vextLevel ? "HIGH" : "LOW");
+        sScan(true);
+        break;
+      case 'h': testMAX30102(); printSummary(); break;
     }
   }
 
+  dsLiveUpdate();
+
+  // MAX30102: ambil FIFO tiap 20 ms untuk deteksi detak
+  static uint32_t lastMax = 0;
+  if (maxOK && millis() - lastMax >= 20) {
+    lastMax = millis();
+    maxReadFifo(true);
+  }
+  // MLX90614: baca tiap 500 ms
+  static uint32_t lastMlx = 0;
+  if (mlxOK && millis() - lastMlx >= 500) {
+    lastMlx = millis();
+    float c;
+    mlxLastTa = mlxReadTemp(0x06, c) ? c : NAN;
+    mlxLastTo = mlxReadTemp(0x07, c) ? c : NAN;
+  }
+
   static uint32_t last = 0;
-  if (livePrint && (rtcOK || imuOK) && millis() - last >= 500) {
+  if (livePrint && (rtcOK || imuOK || dsOK || mlxOK || maxOK) && millis() - last >= 500) {
     last = millis();
-    char line[200];
+    char line[360];
     int n = 0;
 
     DT t;
@@ -1063,6 +1705,26 @@ void loop() {
                     a[0], a[1], a[2], g[0], g[1], g[2], tc);
     } else {
       n += snprintf(line + n, sizeof(line) - n, " | IMU --");
+    }
+    if (dsOK && dsCount) {
+      for (uint8_t i = 0; i < dsCount && n < (int)sizeof(line) - 24; i++) {
+        float c = dsLastC[i];
+        if (isnan(c) || c == DEVICE_DISCONNECTED_C)
+          n += snprintf(line + n, sizeof(line) - n, " | DS%u --", i);
+        else
+          n += snprintf(line + n, sizeof(line) - n, " | DS%u %.2fC", i, c);
+      }
+    } else {
+      n += snprintf(line + n, sizeof(line) - n, " | DS --");
+    }
+    if (mlxOK)
+      n += snprintf(line + n, sizeof(line) - n, " | MLX amb %.2f obj %.2fC", mlxLastTa, mlxLastTo);
+    if (maxOK) {
+      if (maxFinger && maxBpm > 0)
+        n += snprintf(line + n, sizeof(line) - n, " | PPG IR %lu BPM %.0f", (unsigned long)maxLastIR, maxBpm);
+      else
+        n += snprintf(line + n, sizeof(line) - n, " | PPG IR %lu %s", (unsigned long)maxLastIR,
+                      maxFinger ? "jari ok, hitung..." : "no finger");
     }
     Log.println(line);
   }

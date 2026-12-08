@@ -2,6 +2,9 @@
   PocImuShield.h  -  library header-only untuk shield POC_IMU V1.0
   Host  : Heltec Wireless Tracker (ESP32-S3FN8), Arduino framework (PlatformIO / Arduino IDE)
   Isi   : MPU-6500 (IMU, I2C 0x69), DS3231 (RTC, I2C 0x68), microSD (SPI), switch 1.8V
+          + modul sensor eksternal di bus I2C KEDUA (Wire1, 3.3V, power dari Vext):
+            MLX90614 (suhu IR, 0x5A), MAX30102 (PPG / detak, 0x57)
+          + pin power DS18B20 (pakai library OneWire + DallasTemperature di sketch)
   Dep.  : Wire, SPI, SD, FS (bawaan core ESP32)
 
   Pemakaian singkat:
@@ -20,6 +23,13 @@
       3. IMU_CS(45) HIGH   -> MPU mode I2C
       4. SW_PIN(5) LOW dgn drive strength terkecil, lalu HIGH -> SW_1V8 ON, tunggu 100 ms
       5. I2C bus recovery, Wire.begin(6, 7, 100 kHz)
+      6. Vext ON (GPIO3 HIGH), bus recovery, Wire1.begin(26, 37, 100 kHz) -> MLX90614 / MAX30102
+
+  Kenapa modul sensor di bus terpisah?
+      Bus shield (GPIO6/7) ditarik ke 1.8V (R1/R2 ke SW_1V8) dan MPU-6500 tidak toleran 3.3V.
+      Modul MLX/MAX punya pull-up sendiri ke 3.3V, dan kalau modul tidak dapat power, dioda
+      proteksinya menarik SDA/SCL ke bawah sehingga IMU & RTC ikut hilang. Bus kedua memisahkan
+      keduanya total.
 */
 #pragma once
 
@@ -45,12 +55,24 @@ namespace PocPins {
   constexpr uint8_t SPI_MOSI = 10;
   constexpr uint8_t SPI_MISO = 11;
   constexpr uint8_t LORA_CS  = 8;    // SX1262 onboard, share SPI dengan SD
+
+  // Bus sensor eksternal (Wire1, 3.3V). Hasil uji: GPIO35/48 tertarik HIGH dari board,
+  // GPIO36 terbebani ke GND di unit uji -> jangan dipakai untuk I2C.
+  constexpr uint8_t SENS_SDA = 26;
+  constexpr uint8_t SENS_SCL = 37;
+  constexpr uint8_t VEXT     = 3;    // Vext Ctrl Wireless Tracker V1.1: HIGH = Vext 3.3V ON (juga TFT & GNSS)
+
+  // DS18B20 (opsional, driver di sketch via OneWire + DallasTemperature)
+  constexpr uint8_t DS_DQ    = 15;   // data, pull-up 4.7k ke DS_VDD
+  constexpr uint8_t DS_VDD   = 17;   // VDD sensor dari GPIO (HIGH)
 }
 
 namespace PocAddr {
   constexpr uint8_t DS3231 = 0x68;
   constexpr uint8_t MPU    = 0x69;   // AD0 HIGH
   constexpr uint8_t MPU_ALT = 0x68;  // AD0 LOW (bentrok dengan DS3231!)
+  constexpr uint8_t MLX90614 = 0x5A; // bus sensor (Wire1)
+  constexpr uint8_t MAX30102 = 0x57; // bus sensor (Wire1)
 }
 
 // =====================================================================
@@ -59,6 +81,14 @@ namespace PocAddr {
 enum class PocAccelRange : uint8_t { G2 = 0, G4 = 1, G8 = 2, G16 = 3 };
 enum class PocGyroRange  : uint8_t { DPS250 = 0, DPS500 = 1, DPS1000 = 2, DPS2000 = 3 };
 enum class PocSqw        : uint8_t { HZ1 = 0, HZ1024 = 1, HZ4096 = 2, HZ8192 = 3 };
+// MAX30102: sample rate ADC & rata-rata FIFO. Laju data efektif = rate / avg.
+enum class PocPpgRate    : uint8_t { SPS50 = 0, SPS100 = 1, SPS200 = 2, SPS400 = 3 };
+enum class PocPpgAvg     : uint8_t { AVG1 = 0, AVG2 = 1, AVG4 = 2, AVG8 = 3, AVG16 = 4, AVG32 = 5 };
+
+struct PocPpgSample {
+  uint32_t red;          // 18-bit
+  uint32_t ir;           // 18-bit
+};
 
 struct PocImuData {
   float ax, ay, az;      // g
@@ -87,6 +117,104 @@ struct PocShieldConfig {
   PocGyroRange  gyroRange    = PocGyroRange::DPS2000;
   uint8_t       dlpf         = 3;                  // DLPF gyro/accel ~41 Hz
   uint8_t       sampleDiv    = 4;                  // ODR = 1 kHz / (1 + div) = 200 Hz
+
+  // ---- Bus sensor eksternal (Wire1) ----
+  bool          sensorBus    = true;               // false = Vext & Wire1 tidak disentuh (perilaku v1.0)
+  uint8_t       sensSda      = PocPins::SENS_SDA;
+  uint8_t       sensScl      = PocPins::SENS_SCL;
+  uint32_t      sensFreq     = 100000;             // MLX90614 SMBus maks 100 kHz
+  uint8_t       vextOnLevel  = HIGH;               // Wireless Tracker V1.1: HIGH = ON
+  uint16_t      vextSettleMs = 150;                // tunggu modul start-up setelah Vext ON
+  bool          maxAutoStart = true;               // MAX30102 langsung mulai sampling saat begin()
+  uint8_t       maxLedCurrent = 0x24;              // ~7 mA (0x00..0xFF, 0.2 mA/step)
+  PocPpgRate    maxRate      = PocPpgRate::SPS100;
+  PocPpgAvg     maxAvg       = PocPpgAvg::AVG4;    // 100 sps / 4 = 25 Hz efektif
+  uint32_t      fingerIrThreshold = 50000;         // IR di atas ini = jari menempel (uji: ~2k kosong, ~120k jari)
+
+  // ---- DS18B20 ----
+  bool          dsPowerPin   = true;               // drive DS_VDD (GPIO17) HIGH saat begin()
+};
+
+// =====================================================================
+//  Detak jantung dari sinyal IR MAX30102 (ringan, tanpa buffer besar)
+//  Buang DC -> low-pass -> deteksi puncak dgn ambang adaptif -> median 5 interval.
+//  Hasil BPM hanya keluar setelah >= 3 interval konsisten.
+// =====================================================================
+class PocHeartRate {
+public:
+  void begin(float sampleHz, uint32_t fingerThreshold = 50000) {
+    _fs = sampleHz > 0 ? sampleHz : 25.0f;
+    _thr = fingerThreshold;
+    reset();
+  }
+
+  void reset() {
+    _dc = 0; _lp = 0; _p1 = 0; _p2 = 0; _env = 0;
+    _idx = 0; _lastBeat = 0; _n = 0; _pos = 0; _bpm = 0; _reject = 0;
+    _settle = (uint32_t)(_fs * 1.5f);            // abaikan 1.5 s pertama (DC belum stabil)
+  }
+
+  // Masukkan satu sampel IR. Return true kalau satu detak baru terdeteksi.
+  bool update(uint32_t ir) {
+    _finger = ir > _thr;
+    if (!_finger) { if (_idx) reset(); return false; }
+    _idx++;
+    if (_dc == 0) _dc = ir;
+    _dc += ((float)ir - _dc) * (1.0f / (_fs * 0.8f));   // tau ~0.8 s
+    float ac = _dc - (float)ir;                           // darah naik -> IR turun -> ac positif
+    _lp += (ac - _lp) * 0.35f;                            // low-pass ringan (~3 Hz @25 Hz)
+
+    float a = fabsf(_lp);
+    _env = a > _env ? a : _env * (1.0f - 1.0f / (_fs * 2.0f));
+
+    bool beat = false;
+    // puncak lokal di sampel sebelumnya (_p1), di atas 40% amplitudo
+    if (_idx > _settle && _p1 > _p2 && _p1 >= _lp && _p1 > 0.4f * _env && _env > 0) {
+      // posisi puncak sub-sampel (interpolasi parabola 3 titik)
+      float den = _p2 - 2.0f * _p1 + _lp;
+      float off = den != 0 ? 0.5f * (_p2 - _lp) / den : 0.0f;
+      if (off > 0.5f) off = 0.5f; else if (off < -0.5f) off = -0.5f;
+      float peakIdx = (float)(_idx - 1) + off;
+      float dt = (peakIdx - _lastBeat) / _fs;             // detik
+      if (_lastBeat == 0) {
+        _lastBeat = peakIdx;
+      } else if (dt >= 0.33f) {                           // <= 180 BPM (refractory)
+        if (dt <= 2.0f) {                                 // >= 30 BPM
+          float bpm = 60.0f / dt;
+          float med = median();
+          bool ok = _n < 3 || fabsf(bpm - med) < 0.3f * med || ++_reject >= 3;
+          if (ok) { push(bpm); _reject = 0; _bpm = median(); beat = true; }
+        }
+        _lastBeat = peakIdx;
+      }
+    }
+    _p2 = _p1; _p1 = _lp;
+    return beat;
+  }
+
+  bool  finger() const { return _finger; }
+  bool  valid()  const { return _finger && _n >= 3; }
+  float bpm()    const { return valid() ? _bpm : 0.0f; }
+
+private:
+  float    _fs = 25.0f, _dc = 0, _lp = 0, _p1 = 0, _p2 = 0, _env = 0, _bpm = 0, _lastBeat = 0;
+  float    _buf[5] = {0, 0, 0, 0, 0};
+  uint32_t _thr = 50000, _idx = 0, _settle = 0;
+  uint8_t  _n = 0, _pos = 0, _reject = 0;
+  bool     _finger = false;
+
+  void push(float v) { _buf[_pos] = v; _pos = (_pos + 1) % 5; if (_n < 5) _n++; }
+  float median() const {
+    if (_n == 0) return 0;
+    float t[5];
+    for (uint8_t i = 0; i < _n; i++) t[i] = _buf[i];
+    for (uint8_t i = 1; i < _n; i++) {                   // insertion sort
+      float k = t[i]; int8_t j = i - 1;
+      while (j >= 0 && t[j] > k) { t[j + 1] = t[j]; j--; }
+      t[j + 1] = k;
+    }
+    return t[_n / 2];
+  }
 };
 
 // =====================================================================
@@ -94,7 +222,8 @@ struct PocShieldConfig {
 // =====================================================================
 class PocImuShield {
 public:
-  explicit PocImuShield(TwoWire& wire = Wire) : _wire(wire), _spi(FSPI) {}
+  explicit PocImuShield(TwoWire& wire = Wire, TwoWire& sensWire = Wire1)
+    : _wire(wire), _sens(sensWire), _spi(FSPI) {}
 
   // ---------------- Init ----------------
   // Return true kalau minimal IMU atau RTC terdeteksi. Cek status per bagian dgn imuOk()/rtcOk()/sdOk().
@@ -115,6 +244,11 @@ public:
 
     pinMode(PocPins::RTC_INT, INPUT_PULLUP);
 
+    if (_cfg.dsPowerPin) dsPower(true);
+
+    // Vext harus ON sebelum bus I2C mana pun dipakai: modul sensor tanpa power menahan SDA/SCL.
+    if (_cfg.sensorBus) setVext(true);
+
     if (_cfg.imuOnAtBoot) setImuPower(true);
 
     i2cRecover();
@@ -126,12 +260,15 @@ public:
     _rtcOk = _cfg.rtcInstalled && rtcPresent();
     _imuOk = _imuPowered ? imuBegin() : false;
     _sdOk  = _cfg.mountSd ? sdBegin(_cfg.sdFreq) : false;
+    if (_cfg.sensorBus) sensBegin();
     return _imuOk || _rtcOk;
   }
 
   bool imuOk() const { return _imuOk; }
   bool rtcOk() const { return _rtcOk; }
   bool sdOk()  const { return _sdOk; }
+  bool mlxOk() const { return _mlxOk; }
+  bool maxOk() const { return _maxOk; }
 
   // ---------------- Power 1.8V ----------------
   // Saat OFF: IMU mati DAN pull-up I2C (R1/R2 ke SW_1V8) ikut hilang -> RTC tidak bisa diakses di V1.0.
@@ -369,6 +506,155 @@ public:
     return n > 0;
   }
 
+  // ---------------- Vext & bus sensor (Wire1) ----------------
+  // Vext juga memberi power TFT & GNSS onboard. Saat OFF, MLX/MAX mati dan bus sensor tidak bisa dipakai.
+  void setVext(bool on) {
+    pinMode(PocPins::VEXT, OUTPUT);
+    digitalWrite(PocPins::VEXT, on ? _cfg.vextOnLevel : !_cfg.vextOnLevel);
+    _vextOn = on;
+    if (on) delay(_cfg.vextSettleMs);
+    else { _mlxOk = false; _maxOk = false; }
+  }
+  bool vextOn() const { return _vextOn; }
+
+  // Init bus sensor + deteksi MLX90614 & MAX30102. Dipanggil otomatis oleh begin() (cfg.sensorBus).
+  bool sensBegin() {
+    if (!_vextOn) setVext(true);
+    _sens.end();
+    i2cRecoverPins(_cfg.sensSda, _cfg.sensScl);
+    _sens.begin(_cfg.sensSda, _cfg.sensScl, _cfg.sensFreq);
+    _sens.setTimeOut(50);
+    _mlxOk = mlxBegin();
+    _maxOk = maxBegin();
+    return _mlxOk || _maxOk;
+  }
+  TwoWire& sensWire() { return _sens; }
+  bool sensPresent(uint8_t addr) { return present(_sens, addr); }
+  int  sensScan(Print& out) {
+    int n = 0;
+    for (uint8_t a = 1; a < 127; a++) {
+      if (present(_sens, a)) {
+        out.printf("  0x%02X%s\n", a, a == PocAddr::MLX90614 ? " MLX90614" : a == PocAddr::MAX30102 ? " MAX30102" : "");
+        n++;
+      }
+    }
+    return n;
+  }
+
+  // ---------------- MLX90614 (suhu IR, SMBus) ----------------
+  bool mlxBegin() {
+    _mlxOk = false;
+    if (!present(_sens, PocAddr::MLX90614)) return false;
+    float t;
+    _mlxOk = mlxReadAmbient(t);
+    return _mlxOk;
+  }
+  // Suhu sekitar sensor (die) dan suhu objek yang dibidik. Return false kalau gagal / PEC salah / flag error.
+  bool mlxReadAmbient(float& c) { return mlxReadTemp(0x06, c); }
+  bool mlxReadObject(float& c)  { return mlxReadTemp(0x07, c); }
+  float mlxAmbient() { float c; return mlxReadAmbient(c) ? c : NAN; }
+  float mlxObject()  { float c; return mlxReadObject(c)  ? c : NAN; }
+
+  // ---------------- MAX30102 (PPG) ----------------
+  // Reset + konfigurasi mode SpO2 (RED + IR). Laju data efektif = rate / avg (default 25 Hz).
+  bool maxBegin() {
+    _maxOk = false;
+    if (!present(_sens, PocAddr::MAX30102)) return false;
+    uint8_t part = 0;
+    if (!rd(_sens, PocAddr::MAX30102, 0xFF, &part, 1) || part != 0x15) return false;
+
+    wr(_sens, PocAddr::MAX30102, 0x09, 0x40);                       // reset
+    uint8_t m = 0x40;
+    for (int i = 0; i < 20 && (m & 0x40); i++) { delay(5); rd(_sens, PocAddr::MAX30102, 0x09, &m, 1); }
+
+    uint8_t avg = (uint8_t)_cfg.maxAvg;
+    wr(_sens, PocAddr::MAX30102, 0x08, (avg << 5) | 0x10);          // FIFO: avg, rollover ON
+    // SpO2 config: ADC range 4096 nA (01), sample rate, pulse 411 us (11, 18-bit)
+    wr(_sens, PocAddr::MAX30102, 0x0A, (0x01 << 5) | ((uint8_t)_cfg.maxRate << 2) | 0x03);
+    maxSetLedCurrent(_cfg.maxLedCurrent, _cfg.maxLedCurrent);
+    wr(_sens, PocAddr::MAX30102, 0x02, 0x00);                       // INT_EN1 off
+    wr(_sens, PocAddr::MAX30102, 0x03, 0x02);                       // INT_EN2: DIE_TEMP_RDY
+    maxClearFifo();
+    if (_cfg.maxAutoStart) maxStart();
+
+    static const float rate[4] = {50, 100, 200, 400};
+    _ppgHz = rate[(uint8_t)_cfg.maxRate] / (float)(1 << avg);
+    _hr.begin(_ppgHz, _cfg.fingerIrThreshold);
+    _maxOk = true;
+    return true;
+  }
+  void maxStart()    { wr(_sens, PocAddr::MAX30102, 0x09, 0x03); }   // mode SpO2 (RED + IR)
+  void maxShutdown() { wr(_sens, PocAddr::MAX30102, 0x09, 0x80); }   // hemat daya, LED mati
+  void maxClearFifo() {
+    wr(_sens, PocAddr::MAX30102, 0x04, 0);
+    wr(_sens, PocAddr::MAX30102, 0x05, 0);
+    wr(_sens, PocAddr::MAX30102, 0x06, 0);
+  }
+  // Arus LED 0x00..0xFF (~0.2 mA/step). Naikkan kalau IR dengan jari < ~50k, turunkan kalau mentok 262143.
+  void maxSetLedCurrent(uint8_t red, uint8_t ir) {
+    wr(_sens, PocAddr::MAX30102, 0x0C, red);
+    wr(_sens, PocAddr::MAX30102, 0x0D, ir);
+  }
+  float maxSampleHz() const { return _ppgHz; }
+
+  // Ambil sampel dari FIFO (maks 32). Return jumlah sampel, -1 kalau I2C gagal.
+  int maxReadFifo(PocPpgSample* out, int maxN) {
+    uint8_t wp, rp;
+    if (!rd(_sens, PocAddr::MAX30102, 0x04, &wp, 1) || !rd(_sens, PocAddr::MAX30102, 0x06, &rp, 1)) return -1;
+    int n = (wp - rp) & 0x1F;
+    if (n > maxN) n = maxN;
+    for (int i = 0; i < n; i++) {
+      uint8_t b[6];
+      if (!rd(_sens, PocAddr::MAX30102, 0x07, b, 6)) return -1;
+      out[i].red = (((uint32_t)b[0] << 16) | ((uint32_t)b[1] << 8) | b[2]) & 0x3FFFF;
+      out[i].ir  = (((uint32_t)b[3] << 16) | ((uint32_t)b[4] << 8) | b[5]) & 0x3FFFF;
+    }
+    return n;
+  }
+
+  // Panggil sesering mungkin di loop() (minimal tiap ~1 s supaya FIFO 32 tidak penuh @25 Hz).
+  // Membaca FIFO dan memasukkan IR ke detektor detak. Return jumlah sampel baru.
+  int ppgUpdate() {
+    if (!_maxOk) return 0;
+    PocPpgSample buf[32];
+    int n = maxReadFifo(buf, 32);
+    for (int i = 0; i < n; i++) {
+      _lastPpg = buf[i];
+      _hr.update(buf[i].ir);
+    }
+    return n;
+  }
+  bool     ppgFinger() const { return _hr.finger(); }
+  bool     ppgBpmValid() const { return _hr.valid(); }
+  float    ppgBpm()    const { return _hr.bpm(); }          // 0 kalau belum valid
+  uint32_t ppgIr()     const { return _lastPpg.ir; }
+  uint32_t ppgRed()    const { return _lastPpg.red; }
+  PocHeartRate& heartRate() { return _hr; }
+
+  // Suhu die MAX30102 (~1 C akurasi, bukan suhu tubuh). NAN kalau gagal.
+  float maxDieTemperature() {
+    uint8_t st;
+    rd(_sens, PocAddr::MAX30102, 0x01, &st, 1);                 // clear flag lama
+    if (!wr(_sens, PocAddr::MAX30102, 0x21, 0x01)) return NAN;  // TEMP_EN
+    for (int i = 0; i < 30; i++) {                             // konversi ~29 ms
+      delay(5);
+      if (rd(_sens, PocAddr::MAX30102, 0x01, &st, 1) && (st & 0x02)) {
+        uint8_t ti, tf;
+        if (!rd(_sens, PocAddr::MAX30102, 0x1F, &ti, 1) || !rd(_sens, PocAddr::MAX30102, 0x20, &tf, 1)) return NAN;
+        return (int8_t)ti + (tf & 0x0F) * 0.0625f;
+      }
+    }
+    return NAN;
+  }
+
+  // ---------------- DS18B20 power ----------------
+  // Driver DS18B20 pakai OneWire + DallasTemperature di sketch (DQ = PocPins::DS_DQ).
+  void dsPower(bool on) {
+    pinMode(PocPins::DS_VDD, OUTPUT);
+    digitalWrite(PocPins::DS_VDD, on ? HIGH : LOW);
+    if (on) delay(5);
+  }
+
   // ---------------- Bus & util ----------------
   SPIClass& spi() { return _spi; }
   TwoWire&  wire() { return _wire; }
@@ -390,21 +676,25 @@ public:
   }
 
   // Lepaskan slave yang menahan SDA (mis. DS3231 nyangkut setelah ESP reset). Panggil SEBELUM Wire.begin.
-  bool i2cRecover() {
-    pinMode(PocPins::I2C_SDA, INPUT_PULLUP);
-    pinMode(PocPins::I2C_SCL, OUTPUT_OPEN_DRAIN);
-    digitalWrite(PocPins::I2C_SCL, HIGH);
+  // Return false kalau SDA tetap LOW (short / modul tanpa power menahan bus).
+  bool i2cRecover() { return i2cRecoverPins(PocPins::I2C_SDA, PocPins::I2C_SCL); }
+
+  static bool i2cRecoverPins(uint8_t sda, uint8_t scl) {
+    pinMode(sda, INPUT_PULLUP);
+    pinMode(scl, OUTPUT_OPEN_DRAIN);
+    digitalWrite(scl, HIGH);
     delayMicroseconds(10);
-    for (int i = 0; i < 18 && !digitalRead(PocPins::I2C_SDA); i++) {
-      digitalWrite(PocPins::I2C_SCL, LOW);  delayMicroseconds(10);
-      digitalWrite(PocPins::I2C_SCL, HIGH); delayMicroseconds(10);
+    for (int i = 0; i < 18 && !digitalRead(sda); i++) {
+      digitalWrite(scl, LOW);  delayMicroseconds(10);
+      digitalWrite(scl, HIGH); delayMicroseconds(10);
     }
-    pinMode(PocPins::I2C_SDA, OUTPUT_OPEN_DRAIN);          // STOP
-    digitalWrite(PocPins::I2C_SDA, LOW);  delayMicroseconds(10);
-    digitalWrite(PocPins::I2C_SDA, HIGH); delayMicroseconds(10);
-    pinMode(PocPins::I2C_SDA, INPUT);
-    pinMode(PocPins::I2C_SCL, INPUT);
-    return true;
+    bool freed = digitalRead(sda);
+    pinMode(sda, OUTPUT_OPEN_DRAIN);                       // STOP
+    digitalWrite(sda, LOW);  delayMicroseconds(10);
+    digitalWrite(sda, HIGH); delayMicroseconds(10);
+    pinMode(sda, INPUT);
+    pinMode(scl, INPUT);
+    return freed;
   }
 
   static void formatIso(const PocDateTime& t, char* buf, size_t len) {
@@ -454,26 +744,54 @@ private:
   static constexpr uint8_t R_WHO_AM_I      = 0x75;
 
   TwoWire&        _wire;
+  TwoWire&        _sens;
   SPIClass        _spi;
   PocShieldConfig _cfg;
   bool  _imuPowered = false, _imuOk = false, _rtcOk = false, _sdOk = false;
+  bool  _vextOn = false, _mlxOk = false, _maxOk = false;
+  float _ppgHz = 25.0f;
+  PocHeartRate _hr;
+  PocPpgSample _lastPpg = {0, 0};
   float _accelLsb = 8192.0f, _gyroLsb = 16.4f;
   float _gBias[3] = {0, 0, 0};
   int8_t _sign[3] = {1, 1, 1};
 
-  bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) {
-    _wire.beginTransmission(addr);
-    _wire.write(reg);
-    _wire.write(val);
-    return _wire.endTransmission() == 0;
+  bool writeReg(uint8_t addr, uint8_t reg, uint8_t val) { return wr(_wire, addr, reg, val); }
+  bool readRegs(uint8_t addr, uint8_t reg, uint8_t* buf, uint8_t len) { return rd(_wire, addr, reg, buf, len); }
+
+  static bool present(TwoWire& w, uint8_t addr) {
+    w.beginTransmission(addr);
+    return w.endTransmission() == 0;
+  }
+  static bool wr(TwoWire& w, uint8_t addr, uint8_t reg, uint8_t val) {
+    w.beginTransmission(addr);
+    w.write(reg);
+    w.write(val);
+    return w.endTransmission() == 0;
+  }
+  static bool rd(TwoWire& w, uint8_t addr, uint8_t reg, uint8_t* buf, uint8_t len) {
+    w.beginTransmission(addr);
+    w.write(reg);
+    if (w.endTransmission(false) != 0) return false;
+    if (w.requestFrom(addr, len) != len) return false;
+    for (uint8_t i = 0; i < len; i++) buf[i] = w.read();
+    return true;
   }
 
-  bool readRegs(uint8_t addr, uint8_t reg, uint8_t* buf, uint8_t len) {
-    _wire.beginTransmission(addr);
-    _wire.write(reg);
-    if (_wire.endTransmission(false) != 0) return false;
-    if (_wire.requestFrom(addr, len) != len) return false;
-    for (uint8_t i = 0; i < len; i++) buf[i] = _wire.read();
+  // MLX90614: baca RAM 16-bit + PEC (CRC-8 poly 0x07). Bit 15 = flag error.
+  bool mlxReadTemp(uint8_t cmd, float& c) {
+    uint8_t b[3];
+    if (!rd(_sens, PocAddr::MLX90614, cmd, b, 3)) return false;
+    uint8_t pkt[5] = {(uint8_t)(PocAddr::MLX90614 << 1), cmd, (uint8_t)((PocAddr::MLX90614 << 1) | 1), b[0], b[1]};
+    uint8_t crc = 0;
+    for (uint8_t i = 0; i < 5; i++) {
+      crc ^= pkt[i];
+      for (uint8_t k = 0; k < 8; k++) crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+    }
+    if (crc != b[2]) return false;
+    uint16_t raw = ((uint16_t)b[1] << 8) | b[0];
+    if (raw & 0x8000) return false;
+    c = raw * 0.02f - 273.15f;
     return true;
   }
 

@@ -1,8 +1,8 @@
 {
   "name": "PocImuShield",
-  "version": "1.0.0",
-  "description": "Driver header-only untuk shield POC_IMU V1.0 di Heltec Wireless Tracker (ESP32-S3): IMU MPU-6500, RTC DS3231, microSD, dan switch power 1.8V.",
-  "keywords": "mpu6500, imu, ds3231, rtc, sd, microsd, esp32-s3, heltec, wireless-tracker, shield",
+  "version": "1.1.0",
+  "description": "Driver header-only untuk shield POC_IMU V1.0 di Heltec Wireless Tracker (ESP32-S3): IMU MPU-6500, RTC DS3231, microSD, switch power 1.8V, plus modul MLX90614 (suhu IR) dan MAX30102 (PPG / detak jantung) di bus I2C kedua.",
+  "keywords": "mpu6500, imu, ds3231, rtc, sd, microsd, mlx90614, max30102, ppg, heart-rate, ds18b20, esp32-s3, heltec, wireless-tracker, shield",
   "authors": [
     {
       "name": "Irham",
@@ -32,6 +32,13 @@
       "base": "examples/BasicLogger",
       "files": [
         "BasicLogger.ino"
+      ]
+    },
+    {
+      "name": "Sensors",
+      "base": "examples/Sensors",
+      "files": [
+        "Sensors.ino"
       ]
     },
     {
